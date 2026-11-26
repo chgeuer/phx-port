@@ -1037,13 +1037,15 @@ document.querySelectorAll('a').forEach(a => {
         if (!card) return null;
         const links = [...card.querySelectorAll('a.endpoint')];
         if (links.length === 0) return null;
+        const tlsLinks = links.filter((a) => a.classList.contains('tls'));
+        const preferred = [...tlsLinks, ...links.filter((a) => !a.classList.contains('tls'))];
         const q = fold(query);
         if (q !== '' && !(cardData.get(card)?.name ?? '').includes(q)) {
-            const matched = links.find((a) =>
+            const matched = preferred.find((a) =>
                 fold(a.textContent).includes(q) || fold(a.getAttribute('href')).includes(q));
             if (matched) return matched;
         }
-        return links[0];
+        return preferred[0];
     };
 
     const select = (card, { focus = false, show = true, announce = false } = {}) => {

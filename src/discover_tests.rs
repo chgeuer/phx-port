@@ -170,6 +170,7 @@ fn includes_typeahead_filter_controls_and_project_metadata() {
     assert!(html.contains("data-name=\"contoso&lt;&amp;\""));
     assert!(html.contains("data-name=\"fabrikam\""));
     assert!(html.contains("class=\"type-filter\""));
+    assert!(html.contains("a.classList.contains('tls')"));
 }
 
 #[test]
