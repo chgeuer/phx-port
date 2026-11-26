@@ -20,7 +20,7 @@ defmodule PhxpHandoffSample.MixProject do
 
   defp deps do
     [
-      {:bandit, "~> 1.12"},
+      {:bandit, "~> 1.14"},
       {:plug, "~> 1.20"},
       {:phx_port_handoff, path: "../../phx_port_handoff"}
     ]

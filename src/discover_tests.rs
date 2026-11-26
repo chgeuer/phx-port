@@ -146,3 +146,36 @@ fn keeps_links_clickable_after_the_discover_server_closes() {
     assert!(!html.contains("removeAttribute('href')"));
     assert!(html.contains("The discover server has closed. This list may be out of date."));
 }
+
+#[test]
+fn includes_typeahead_filter_controls_and_project_metadata() {
+    let html = build_discover_html(&[
+        RunningProject {
+            dir: "/srv/contoso<&".to_string(),
+            role: "main".to_string(),
+            port: 4400,
+            hostnames: vec![],
+        },
+        RunningProject {
+            dir: "/srv/fabrikam".to_string(),
+            role: "https".to_string(),
+            port: 4401,
+            hostnames: vec!["app.fabrikam.test".to_string()],
+        },
+    ]);
+
+    assert!(html.contains("id=\"filter-input\""));
+    assert!(html.contains("id=\"filter-clear\""));
+    assert!(html.contains("id=\"filter-empty\""));
+    assert!(html.contains("data-name=\"contoso&lt;&amp;\""));
+    assert!(html.contains("data-name=\"fabrikam\""));
+    assert!(html.contains("class=\"type-filter\""));
+}
+
+#[test]
+fn omits_filter_empty_placeholder_when_no_projects_are_running() {
+    let html = build_discover_html(&[]);
+
+    assert!(html.contains("No projects are currently running."));
+    assert!(!html.contains("id=\"filter-empty\""));
+}

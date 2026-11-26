@@ -23,7 +23,7 @@ defmodule PhxPortHandoff.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:bandit, "~> 1.12", only: :test},
+      {:bandit, "~> 1.14", only: :test},
       {:igniter, "~> 0.8", optional: true},
       {:rustler, "~> 0.36.1"},
       {:thousand_island, "~> 1.4"}

@@ -7,6 +7,16 @@ use std::process;
 use std::time::{Duration, Instant};
 use toml_edit::DocumentMut;
 
+// A CLI consumer may stop reading before all output has been printed.
+macro_rules! println {
+    () => {
+        crate::stdout::write_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        crate::stdout::write_line(format_args!($($arg)*))
+    };
+}
+
 // Daemon diagnostics must not abort the process when a supervising log pipe closes.
 macro_rules! eprintln {
     () => {
@@ -40,6 +50,7 @@ mod route_cache;
 mod route_claims;
 mod route_pattern;
 mod stderr;
+mod stdout;
 mod systemd_service;
 mod tls_client_hello;
 #[cfg(unix)]
@@ -797,7 +808,10 @@ fn build_discover_html(projects: &[RunningProject]) -> String {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(dir);
-            items.push_str("    <li class=\"project-card\">");
+            items.push_str(&format!(
+                "    <li class=\"project-card\" data-name=\"{name}\">",
+                name = escape_html(name),
+            ));
             items.push_str(&format!(
                 "<div class=\"project\"><strong>{name}</strong>\
                  <div class=\"dir\">{dir}</div></div>\
@@ -839,6 +853,9 @@ fn build_discover_html(projects: &[RunningProject]) -> String {
             }
             items.push_str("</div></li>\n");
         }
+        items.push_str(
+            "    <li id=\"filter-empty\" class=\"empty\" hidden>No matching projects.</li>\n",
+        );
     }
 
     let template = r#"<!DOCTYPE html>
@@ -849,10 +866,30 @@ fn build_discover_html(projects: &[RunningProject]) -> String {
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
        background: #1a1a2e; color: #eee; padding: 2rem; min-height: 100vh; }
-h1 { font-size: 1.4rem; margin-bottom: 1.5rem; color: #e94560; }
+.header { position: sticky; top: 0; z-index: 10; display: flex; align-items: center;
+          justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+          background: #1a1a2e; padding: 0.25rem 0 1rem; margin-bottom: 0.5rem; }
+h1 { font-size: 1.4rem; color: #e94560; }
+.type-filter { position: relative; flex: 0 1 16rem; min-width: 10rem; }
+.type-filter:not(:focus-within):has(input:placeholder-shown) {
+  position: absolute; width: 1px; height: 1px; min-width: 0;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
+.type-filter input { width: 100%; padding: 0.4rem 1.8rem 0.4rem 0.65rem; border-radius: 5px;
+                     border: 1px solid #2b3a67; background: #16213e; color: #eee;
+                     font: inherit; font-size: 0.9rem; outline: none; }
+.type-filter input:focus { border-color: #e94560; }
+.type-filter input::placeholder { color: #7f8ca6; }
+.filter-clear { position: absolute; right: 0.35rem; top: 50%; transform: translateY(-50%);
+                border: 0; background: transparent; color: #888; cursor: pointer;
+                font-size: 1rem; line-height: 1; padding: 0.15rem 0.3rem; }
+.filter-clear:hover { color: #eee; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden;
+           clip-path: inset(50%); white-space: nowrap; }
 ul { list-style: none; }
 li { margin-bottom: 0.75rem; padding: 0.9rem 1rem; background: #16213e;
-     border-radius: 6px; }
+     border-radius: 6px; transition: background 0.12s ease-out; }
+.project-card[data-selected] { background: #1d2d50; box-shadow: inset 3px 0 0 #e94560; }
 .project { margin-bottom: 0.65rem; }
 .services { display: grid; grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));
             gap: 0.75rem; }
@@ -871,14 +908,252 @@ li { margin-bottom: 0.75rem; padding: 0.9rem 1rem; background: #16213e;
 footer { margin-top: 2rem; color: #555; font-size: 0.8rem; }
 </style></head>
 <body>
+<header class="header">
 <h1>&#128268; phx-port &mdash; running projects</h1>
-<ul>
+<div class="type-filter">
+<input id="filter-input" type="text" placeholder="Filter"
+       aria-label="Filter running projects" aria-describedby="filter-hint"
+       autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go">
+<button type="button" id="filter-clear" class="filter-clear" aria-label="Clear filter" hidden>&times;</button>
+</div>
+</header>
+<p id="filter-hint" class="sr-only">Type to filter, up and down arrows select a project, Enter opens it, Escape clears.</p>
+<p id="filter-status" class="sr-only" role="status"></p>
+<ul id="projects">
 ITEMS_PLACEHOLDER</ul>
-<footer>Click a project to open it. This page will close automatically.</footer>
+<footer>Click a project or type to filter, &uarr;/&darr; to select, Enter to open, Esc to clear. This page will close automatically.</footer>
 <script>
 document.querySelectorAll('a').forEach(a => {
     a.addEventListener('click', () => navigator.sendBeacon('/shutdown'));
 });
+(() => {
+    const MAC = /Mac|iP(hone|ad|od)/.test(navigator.platform || navigator.userAgent);
+    const NAMED_KEY = /^[A-Z][A-Za-z0-9]+$/;
+    const TEXT_ENTRY =
+        'textarea, select, input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=reset], [type=color], [type=file], [type=image])';
+
+    const header = document.querySelector('.header');
+    const field = document.getElementById('filter-input');
+    const clearBtn = document.getElementById('filter-clear');
+    const statusRegion = document.getElementById('filter-status');
+    const list = document.getElementById('projects');
+    const emptyRow = document.getElementById('filter-empty');
+    const cards = [...list.querySelectorAll(':scope > li.project-card')];
+
+    const fold = (text) => String(text ?? '').normalize('NFC').toLowerCase();
+    const cardSearchText = (card) => fold([
+        card.dataset.name ?? '',
+        card.querySelector('.dir')?.textContent ?? '',
+        ...[...card.querySelectorAll('.role, .endpoint')].map((el) => el.textContent ?? ''),
+    ].join(' '));
+    const cardData = new Map(cards.map((card) => [card, {
+        name: fold(card.dataset.name ?? ''),
+        text: cardSearchText(card),
+    }]));
+
+    const visibleCards = () => cards.filter((card) => !card.hidden);
+    const selected = () => cards.find((card) => card.hasAttribute('data-selected')) ?? null;
+
+    const printable = (key) =>
+        typeof key === 'string' && key !== '' && ([...key].length === 1 || !NAMED_KEY.test(key));
+
+    const typesText = (event) => {
+        if (event.isComposing || event.metaKey || !printable(event.key)) return false;
+        if (event.getModifierState?.('AltGraph') || (!MAC && event.ctrlKey && event.altKey)) return true;
+        return !event.ctrlKey && (MAC || !event.altKey);
+    };
+
+    const plain = (event) => !(event.altKey || event.ctrlKey || event.metaKey || event.shiftKey);
+
+    const where = (target) => {
+        if (!(target instanceof Element) || target === document.body || target === document.documentElement) return 'page';
+        if (target === field) return 'field';
+        if (target.isContentEditable || target.matches(TEXT_ENTRY)) return 'editable';
+        if (target.matches('a.endpoint') && list.contains(target)) return 'row';
+        if (target.closest('button, a, summary')) return 'control';
+        return 'page';
+    };
+
+    const keyAction = (event, place, filter) => {
+        if (event.isComposing || place === 'editable') return null;
+        if (typesText(event)) {
+            if (place === 'field') return null;
+            if (event.key === ' ') return filter !== '' && (place === 'page' || place === 'row') ? 'type' : null;
+            return 'type';
+        }
+        if (!plain(event)) return null;
+        switch (event.key) {
+            case 'Backspace':
+                return filter !== '' && place !== 'field' ? 'type' : null;
+            case 'ArrowDown':
+            case 'ArrowUp':
+                return 'move';
+            case 'Home':
+            case 'End':
+                return place === 'field' ? null : 'move';
+            case 'Enter':
+                return place === 'field' || place === 'page' ? 'open' : null;
+            case 'Escape':
+                return 'escape';
+            default:
+                return null;
+        }
+    };
+
+    const nextIndex = (index, count, key) => {
+        if (count === 0) return null;
+        switch (key) {
+            case 'ArrowDown': return index < 0 ? 0 : Math.min(index + 1, count - 1);
+            case 'ArrowUp': return index < 0 ? count - 1 : Math.max(index - 1, 0);
+            case 'Home': return 0;
+            case 'End': return count - 1;
+            default: return null;
+        }
+    };
+
+    const say = (text) => {
+        if (!statusRegion) return;
+        statusRegion.textContent = statusRegion.textContent === text ? `${text}\u00a0` : text;
+    };
+
+    const describe = (card) => {
+        const visible = visibleCards();
+        const name = card.dataset.name ?? '';
+        return `${name}, ${visible.indexOf(card) + 1} of ${visible.length}`;
+    };
+
+    const reveal = (card) => {
+        const box = card.getBoundingClientRect();
+        const view = window.visualViewport;
+        const top = Math.max(header?.getBoundingClientRect().bottom ?? 0, view?.offsetTop ?? 0);
+        const bottom = view ? view.offsetTop + view.height : window.innerHeight;
+        let by = 0;
+        if (box.top < top) by = box.top - top - 8;
+        else if (box.bottom > bottom) by = Math.min(box.bottom - bottom + 8, box.top - top);
+        if (by !== 0) window.scrollBy(0, by);
+    };
+
+    const targetLink = (card, query = field?.value ?? '') => {
+        if (!card) return null;
+        const links = [...card.querySelectorAll('a.endpoint')];
+        if (links.length === 0) return null;
+        const q = fold(query);
+        if (q !== '' && !(cardData.get(card)?.name ?? '').includes(q)) {
+            const matched = links.find((a) =>
+                fold(a.textContent).includes(q) || fold(a.getAttribute('href')).includes(q));
+            if (matched) return matched;
+        }
+        return links[0];
+    };
+
+    const select = (card, { focus = false, show = true, announce = false } = {}) => {
+        for (const other of cards) {
+            if (other !== card) other.removeAttribute('data-selected');
+        }
+        if (!card || card.hidden) return;
+        card.setAttribute('data-selected', '');
+        if (focus) targetLink(card)?.focus({ preventScroll: true });
+        if (show) reveal(card);
+        if (announce) say(describe(card));
+    };
+
+    const bestMatch = (query) => {
+        const visible = visibleCards();
+        if (visible.length === 0) return null;
+        if (query === '') {
+            const current = selected();
+            return current && !current.hidden ? current : null;
+        }
+        return (
+            visible.find((card) => (cardData.get(card)?.name ?? '').startsWith(query)) ??
+            visible.find((card) => (cardData.get(card)?.name ?? '').includes(query)) ??
+            visible[0]
+        );
+    };
+
+    const applyFilter = () => {
+        const raw = field.value;
+        const q = fold(raw);
+        if (clearBtn) clearBtn.hidden = raw === '';
+        for (const card of cards) {
+            card.hidden = q !== '' && !(cardData.get(card)?.text ?? '').includes(q);
+        }
+        const visible = visibleCards();
+        if (emptyRow) emptyRow.hidden = !(cards.length > 0 && q !== '' && visible.length === 0);
+
+        const match = bestMatch(q);
+        const inField = document.activeElement === field;
+        if (match) select(match, { announce: inField });
+        else {
+            select(null);
+            if (inField && q !== '') say('No matches');
+        }
+    };
+
+    const move = (key, place) => {
+        const visible = visibleCards();
+        const index = nextIndex(visible.indexOf(selected()), visible.length, key);
+        if (index === null) return;
+        const inField = place === 'field';
+        select(visible[index], { focus: !inField, announce: inField });
+    };
+
+    const open = () => targetLink(selected())?.click();
+
+    const escape = (place) => {
+        const cleared = field.value !== '';
+        if (cleared) {
+            field.value = '';
+            applyFilter();
+        }
+        if (place === 'field') {
+            const link = targetLink(selected());
+            if (link) link.focus({ preventScroll: true });
+            else field.blur();
+            return true;
+        }
+        const card = selected();
+        if (cleared || !card) return cleared;
+        select(null);
+        if (card.contains(document.activeElement)) document.activeElement.blur();
+        return true;
+    };
+
+    const typeInto = () => {
+        field.focus({ preventScroll: true });
+        const end = field.value.length;
+        try { field.setSelectionRange(end, end); } catch {}
+    };
+
+    if (field && cards.length > 0) {
+        field.addEventListener('input', applyFilter);
+        clearBtn?.addEventListener('click', () => {
+            field.value = '';
+            applyFilter();
+            field.focus({ preventScroll: true });
+        });
+        document.addEventListener('keydown', (event) => {
+            if (event.defaultPrevented) return;
+            const place = where(event.target);
+            const action = keyAction(event, place, field.value);
+            if (action === 'type') {
+                typeInto();
+            } else if (action === 'escape') {
+                if (escape(place)) event.preventDefault();
+            } else if (action !== null && visibleCards().length > 0) {
+                event.preventDefault();
+                if (action === 'move') move(event.key, place);
+                else open();
+            }
+        });
+        document.addEventListener('focusin', (event) => {
+            const link = event.target instanceof Element ? event.target.closest('a.endpoint') : null;
+            const card = link?.closest('li.project-card');
+            if (card && !card.hidden) select(card, { show: false });
+        });
+        if (field.value !== '') applyFilter();
+    }
+})();
 (function poll() {
     setTimeout(async () => {
         try { await fetch('/ping'); poll(); }
