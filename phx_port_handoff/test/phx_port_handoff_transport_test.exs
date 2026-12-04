@@ -341,8 +341,137 @@ defmodule PhxPortHandoff.TransportTest do
     end
   end
 
+  @tag timeout: 30_000
+  test "peer closing control socket mid-handshake returns :econnaborted on accept", %{tls: tls} do
+    path = Path.join(temporary_directory(), "handoff.sock")
+    assert {:ok, broker} = Native.listen(path)
+
+    try do
+      abort_after_hello(path)
+      assert {:error, :econnaborted} = PhxPortHandoff.accept(broker)
+
+      accept_after_ready = Task.async(fn -> PhxPortHandoff.accept(broker) end)
+      abort_after_ready(path)
+      assert {:error, :econnaborted} = Task.await(accept_after_ready, 5_000)
+    after
+      Native.close_listener(broker)
+    end
+
+    transport_path = Path.join(temporary_directory(), "transport-handoff.sock")
+    assert {:ok, listener} = Transport.listen(443, [handoff_path: transport_path] ++ tls)
+
+    try do
+      abort_after_hello(transport_path)
+      assert {:error, :econnaborted} = Transport.accept(listener)
+
+      accept_after_ready = Task.async(fn -> Transport.accept(listener) end)
+      abort_after_ready(transport_path)
+      assert {:error, :econnaborted} = Task.await(accept_after_ready, 5_000)
+    after
+      Transport.close(listener)
+    end
+  end
+
+  @tag timeout: 30_000
+  test "ThousandIsland acceptor survives aborted handoffs and serves a normal handoff", %{
+    tls: tls
+  } do
+    {child_options, path} =
+      configure_endpoint(
+        ip: {127, 0, 0, 1},
+        port: 0,
+        thousand_island_options: [transport_options: tls]
+      )
+
+    reference = make_ref()
+
+    :ok =
+      :telemetry.attach_many(
+        reference,
+        [
+          [:thousand_island, :acceptor, :start],
+          [:thousand_island, :acceptor, :econnaborted],
+          [:thousand_island, :acceptor, :stop]
+        ],
+        &__MODULE__.report_acceptor_event/4,
+        {self(), reference}
+      )
+
+    on_exit(fn -> :telemetry.detach(reference) end)
+
+    start_supervised!({PhxPortHandoff, child_options})
+
+    assert_receive {^reference, [:thousand_island, :acceptor, :start], _measurements,
+                    %{telemetry_span_context: acceptor_span}},
+                   1_000
+
+    abort_after_hello(path)
+
+    assert_receive {^reference, [:thousand_island, :acceptor, :econnaborted], _measurements,
+                    %{telemetry_span_context: ^acceptor_span}},
+                   1_000
+
+    abort_after_ready(path)
+
+    assert_receive {^reference, [:thousand_island, :acceptor, :econnaborted], _measurements,
+                    %{telemetry_span_context: ^acceptor_span}},
+                   1_000
+
+    refute_receive {^reference, [:thousand_island, :acceptor, :stop], _, _}, 50
+    refute_receive {^reference, [:thousand_island, :acceptor, :start], _, _}, 50
+
+    assert handoff_request(path, tls) =~ "200 OK"
+  end
+
   def report_connection_stop(_event, measurements, metadata, {pid, reference}) do
     send(pid, {reference, measurements, metadata})
+  end
+
+  def report_acceptor_event(event, measurements, metadata, {pid, reference}) do
+    send(pid, {reference, event, measurements, metadata})
+  end
+
+  defp abort_after_hello(path) do
+    {:ok, control} = :socket.open(:local, control_socket_type(), :default)
+
+    try do
+      :ok = :socket.connect(control, %{family: :local, path: path}, 1_000)
+      :ok = :socket.send(control, phxp_empty_frame(1), 1_000)
+    after
+      :socket.close(control)
+    end
+  end
+
+  defp abort_after_ready(path) do
+    {:ok, control} = :socket.open(:local, control_socket_type(), :default)
+
+    try do
+      :ok = :socket.connect(control, %{family: :local, path: path}, 1_000)
+      :ok = :socket.send(control, phxp_empty_frame(1), 1_000)
+      expected_ready = phxp_empty_frame(2)
+      assert ^expected_ready = recv_exact_control(control, 40)
+    after
+      :socket.close(control)
+    end
+  end
+
+  defp recv_exact_control(socket, expected_bytes) do
+    recv_exact_control(socket, expected_bytes, <<>>)
+  end
+
+  defp recv_exact_control(_socket, 0, acc), do: acc
+
+  defp recv_exact_control(socket, remaining, acc) do
+    {:ok, chunk} = :socket.recv(socket, remaining, 1_000)
+    recv_exact_control(socket, remaining - byte_size(chunk), acc <> chunk)
+  end
+
+  defp control_socket_type do
+    if :os.type() == {:unix, :linux}, do: :seqpacket, else: :stream
+  end
+
+  defp phxp_empty_frame(type) do
+    <<"PHXP", 1, type, 0::16, 0::128, 0::32, 0::64, 0::16, 0::16>>
   end
 
   defp configure_endpoint(https) do
