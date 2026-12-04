@@ -4,7 +4,7 @@ defmodule PhxPortHandoff.MixProject do
   def project do
     [
       app: :phx_port_handoff,
-      version: "0.1.0",
+      version: "0.1.1",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       test_ignore_filters: [&String.starts_with?(&1, "test/support/")],
