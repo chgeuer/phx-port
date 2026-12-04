@@ -688,6 +688,47 @@ than falling back to relay.
 The backend is the sole owner. phx-port must not retain a descriptor, call
 shutdown, monitor payload traffic, or attempt to reclaim the connection.
 
+### Peer suspension, control timeout, and disconnect
+
+Either participant may stall (for example under `SIGSTOP`/`SIGCONT` pause or
+scheduler delay), time out, or close the Unix control channel mid-handoff:
+
+- **Workload paused or slow (`phx-port` `CONTROL_TIMEOUT = 1s` expires):**
+  - *Before `sendmsg` (`connect`, `HELLO`/`READY`, or `sendmsg` failure):*
+    `phx-port` closes the control socket and safely falls back to loopback
+    relay (`Outcome::Unavailable`). When the workload resumes, `try_accept`
+    encounters EOF, `EPIPE`, `ECONNRESET`, `ENOTCONN`, or `ECONNABORTED` on the
+    queued control connection, drops any partial control state, and returns
+    `:econnaborted` (or `:closed` when the listener is closed) so
+    `ThousandIsland.Acceptor` continues accepting without crashing.
+  - *After `sendmsg` (`sendmsg` > 0):* `phx-port` has already dropped its copy
+    of the client TCP descriptor without `shutdown(2)` and never falls back to
+    relay (`Outcome::Delivered`). When the workload resumes and `try_accept`
+    reads the queued `HANDOFF` + `SCM_RIGHTS` descriptor,
+    `PhxPortHandoff.Transport.controlling_process/2` first transfers Erlang port
+    ownership via `:gen_tcp.controlling_process/2`. If `:gen_tcp.controlling_process/2`
+    succeeds and the advisory `Native.adopted/1` acknowledgement encounters
+    `:econnaborted` (`EPIPE` / peer disconnect / timeout), `respond/3` closes the
+    control socket and removes `connection_id`, and `controlling_process/2`
+    returns `:ok` so the sole-owner backend completes the TLS handshake and
+    serves the live client rather than tearing down an already-adopted socket.
+    If `:gen_tcp.controlling_process/2` itself fails, `Native.adopted/1` is not
+    called and `ThousandIsland.Connection` closes the socket (`Native.rejected/2`
+    + `:gen_tcp.close/1`).
+- **Peer (`phx-port`) paused or slow (`phx_port_handoff` `CONTROL_TIMEOUT = 2s`
+  expires):** Post-accept blocking control I/O (`read_control_frame`,
+  `receive_descriptor`, `send_message`) runs with `SO_RCVTIMEO` and
+  `SO_SNDTIMEO` set to `2s`. On expiry (`EAGAIN`/`EWOULDBLOCK`/`ETIMEDOUT` on
+  Linux; `WouldBlock`/`TimedOut` on macOS), the receiver aborts that single
+  stalled handshake, drops the control socket and any partial descriptors, and
+  returns `:econnaborted` (distinct from `:eagain` returned only when the
+  nonblocking accept queue is empty).
+- **Non-disconnect errors preserved:** `EMFILE`, `ENFILE`, `EACCES`, `EPERM`,
+  wrong peer UID, malformed `PHXP` headers, invalid or non-TCP descriptors,
+  duplicate `connection_id`, and non-`:econnaborted` errors from
+  `Native.adopted/1` remain explicit errors and are never concealed as
+  `:econnaborted`.
+
 ### BEAM descriptor release
 
 If a BEAM process ever transfers an already wrapped socket onward, closing via

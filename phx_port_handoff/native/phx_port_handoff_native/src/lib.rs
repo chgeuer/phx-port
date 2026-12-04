@@ -585,9 +585,26 @@ impl ControlError {
         }
     }
 
+    fn from_control_io_errno(context: &str, error: Errno) -> Self {
+        if is_peer_disconnect_errno(error) || is_control_timeout_errno(error) {
+            Self::PeerAborted
+        } else {
+            Self::Failure(format!("{context}: {error}"))
+        }
+    }
+
     #[cfg(any(target_os = "macos", test))]
     fn from_io(context: &str, error: std::io::Error) -> Self {
         if is_peer_disconnect_io(&error) {
+            Self::PeerAborted
+        } else {
+            Self::Failure(format!("{context}: {error}"))
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn from_control_io(context: &str, error: std::io::Error) -> Self {
+        if is_peer_disconnect_io(&error) || is_control_timeout_io(&error) {
             Self::PeerAborted
         } else {
             Self::Failure(format!("{context}: {error}"))
@@ -623,6 +640,10 @@ fn is_peer_disconnect_errno(error: Errno) -> bool {
     )
 }
 
+fn is_control_timeout_errno(error: Errno) -> bool {
+    error == Errno::EAGAIN || error == Errno::EWOULDBLOCK || error == Errno::ETIMEDOUT
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn is_peer_disconnect_io(error: &std::io::Error) -> bool {
     matches!(
@@ -638,11 +659,22 @@ fn is_peer_disconnect_io(error: &std::io::Error) -> bool {
         .is_some_and(is_peer_disconnect_errno)
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_control_timeout_io(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    ) || error
+        .raw_os_error()
+        .map(Errno::from_raw)
+        .is_some_and(is_control_timeout_errno)
+}
+
 #[cfg(target_os = "linux")]
 fn accept_control(listener: &OwnedFd) -> Result<Option<Control>, ControlError> {
     match accept4(listener.as_raw_fd(), SockFlag::SOCK_CLOEXEC) {
         Ok(fd) => Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) })),
-        Err(Errno::EAGAIN) => Ok(None),
+        Err(error) if error == Errno::EAGAIN || error == Errno::EWOULDBLOCK => Ok(None),
         Err(Errno::EINTR) => Ok(None),
         Err(error) => Err(ControlError::from_errno(
             "cannot accept handoff connection",
@@ -660,7 +692,7 @@ fn accept_control(listener: &OwnedFd) -> Result<Option<Control>, ControlError> {
             set_nonblocking(&fd, false).map_err(ControlError::failure)?;
             Ok(Some(UnixStream::from(fd)))
         }
-        Err(Errno::EAGAIN) => Ok(None),
+        Err(error) if error == Errno::EAGAIN || error == Errno::EWOULDBLOCK => Ok(None),
         Err(Errno::EINTR) => Ok(None),
         Err(error) => Err(ControlError::from_errno(
             "cannot accept handoff connection",
@@ -737,8 +769,9 @@ fn configure_control(control: &Control) -> Result<(), ControlError> {
 #[cfg(target_os = "linux")]
 fn read_control_frame(control: &mut Control) -> Result<Option<Vec<u8>>, ControlError> {
     let mut packet = vec![0_u8; MAX_PACKET_LENGTH + 1];
-    let length = recv(control.as_raw_fd(), &mut packet, MsgFlags::empty())
-        .map_err(|error| ControlError::from_errno("cannot receive handoff frame", error))?;
+    let length = recv(control.as_raw_fd(), &mut packet, MsgFlags::empty()).map_err(|error| {
+        ControlError::from_control_io_errno("cannot receive handoff frame", error)
+    })?;
     if length == 0 {
         return Ok(None);
     }
@@ -751,7 +784,7 @@ fn read_control_frame(control: &mut Control) -> Result<Option<Vec<u8>>, ControlE
     let mut initial = vec![0_u8; MAX_PACKET_LENGTH + 1];
     let received = control
         .read(&mut initial)
-        .map_err(|error| ControlError::from_io("cannot read handoff frame", error))?;
+        .map_err(|error| ControlError::from_control_io("cannot read handoff frame", error))?;
     if received == 0 {
         return Ok(None);
     }
@@ -770,7 +803,9 @@ fn receive_descriptor(control: &mut Control) -> Result<(Vec<u8>, Vec<OwnedFd>), 
             Some(&mut ancillary),
             receive_descriptor_flags(),
         )
-        .map_err(|error| ControlError::from_errno("cannot receive handed-off descriptor", error))?;
+        .map_err(|error| {
+            ControlError::from_control_io_errno("cannot receive handed-off descriptor", error)
+        })?;
         let descriptors = message
             .cmsgs()
             .map_err(|error| {
@@ -814,8 +849,9 @@ fn receive_descriptor_flags() -> MsgFlags {
 
 #[cfg(target_os = "linux")]
 fn send_message(control: &mut Control, packet: &[u8]) -> Result<(), ControlError> {
-    let sent = send(control.as_raw_fd(), packet, MsgFlags::MSG_NOSIGNAL)
-        .map_err(|error| ControlError::from_errno("cannot send handoff response", error))?;
+    let sent = send(control.as_raw_fd(), packet, MsgFlags::MSG_NOSIGNAL).map_err(|error| {
+        ControlError::from_control_io_errno("cannot send handoff response", error)
+    })?;
     if sent != packet.len() {
         return Err(ControlError::failure(
             "handoff response was only partially sent",
@@ -828,7 +864,7 @@ fn send_message(control: &mut Control, packet: &[u8]) -> Result<(), ControlError
 fn send_message(control: &mut Control, packet: &[u8]) -> Result<(), ControlError> {
     control
         .write_all(packet)
-        .map_err(|error| ControlError::from_io("cannot send handoff response", error))
+        .map_err(|error| ControlError::from_control_io("cannot send handoff response", error))
 }
 
 fn send_response(
@@ -945,7 +981,7 @@ fn read_exact_part(
     frame.resize(target_length, 0);
     control
         .read_exact(&mut frame[start..])
-        .map_err(|error| ControlError::from_io("cannot read handoff frame", error))
+        .map_err(|error| ControlError::from_control_io("cannot read handoff frame", error))
 }
 
 fn empty_message(message_type: u8, connection_id: [u8; 16], reason_code: u16) -> [u8; 40] {
@@ -1318,6 +1354,79 @@ mod tests {
             ),
             ControlError::Failure("cannot read handoff frame: timed out".to_string())
         );
+
+        for errno in [
+            Errno::EPIPE,
+            Errno::ECONNRESET,
+            Errno::ENOTCONN,
+            Errno::ECONNABORTED,
+            Errno::EAGAIN,
+            Errno::EWOULDBLOCK,
+            Errno::ETIMEDOUT,
+        ] {
+            assert_eq!(
+                ControlError::from_control_io_errno("context", errno),
+                ControlError::PeerAborted
+            );
+        }
+
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+        ] {
+            assert_eq!(
+                ControlError::from_control_io("context", io::Error::new(kind, "timed out")),
+                ControlError::PeerAborted
+            );
+        }
+
+        for errno in [
+            Errno::EMFILE,
+            Errno::ENFILE,
+            Errno::EACCES,
+            Errno::EPERM,
+            Errno::EINVAL,
+        ] {
+            assert_eq!(
+                ControlError::from_errno("cannot accept handoff connection", errno),
+                ControlError::Failure(format!("cannot accept handoff connection: {errno}"))
+            );
+            assert_eq!(
+                ControlError::from_control_io_errno("cannot receive handoff frame", errno),
+                ControlError::Failure(format!("cannot receive handoff frame: {errno}"))
+            );
+        }
+    }
+
+    #[test]
+    fn control_io_timeout_returns_peer_aborted_without_disconnect() {
+        let (mut receiver, _peer) = control_pair();
+        #[cfg(target_os = "linux")]
+        {
+            let timeout = nix::sys::time::TimeVal::new(0, 50_000);
+            nix::sys::socket::setsockopt(&receiver, super::sockopt::ReceiveTimeout, &timeout)
+                .unwrap();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            receiver
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+        }
+
+        assert_eq!(
+            read_control_frame(&mut receiver),
+            Err(ControlError::PeerAborted)
+        );
+        assert!(matches!(
+            receive_descriptor(&mut receiver),
+            Err(ControlError::PeerAborted)
+        ));
     }
 
     #[test]

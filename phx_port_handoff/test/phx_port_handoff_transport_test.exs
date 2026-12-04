@@ -423,12 +423,460 @@ defmodule PhxPortHandoff.TransportTest do
     assert handoff_request(path, tls) =~ "200 OK"
   end
 
+  @tag timeout: 30_000
+  test "peer closing before HELLO returns :econnaborted on accept" do
+    path = Path.join(temporary_directory(), "handoff.sock")
+    assert {:ok, broker} = Native.listen(path)
+
+    try do
+      abort_before_hello(path)
+      assert {:error, :econnaborted} = PhxPortHandoff.accept(broker)
+    after
+      Native.close_listener(broker)
+    end
+  end
+
+  @tag timeout: 30_000
+  test "stalled peer hitting CONTROL_TIMEOUT aborts cleanly and keeps acceptor running", %{
+    tls: tls
+  } do
+    {child_options, path} =
+      configure_endpoint(
+        ip: {127, 0, 0, 1},
+        port: 0,
+        thousand_island_options: [transport_options: tls]
+      )
+
+    reference = make_ref()
+
+    :ok =
+      :telemetry.attach_many(
+        reference,
+        [
+          [:thousand_island, :acceptor, :start],
+          [:thousand_island, :acceptor, :econnaborted],
+          [:thousand_island, :acceptor, :stop],
+          [:thousand_island, :acceptor, :spawn_error]
+        ],
+        &__MODULE__.report_acceptor_event/4,
+        {self(), reference}
+      )
+
+    on_exit(fn -> :telemetry.detach(reference) end)
+
+    start_supervised!({PhxPortHandoff, child_options})
+
+    assert_receive {^reference, [:thousand_island, :acceptor, :start], _measurements,
+                    %{telemetry_span_context: acceptor_span}},
+                   1_000
+
+    # 1. Peer connects and stalls without sending HELLO -> 2s CONTROL_TIMEOUT.
+    {:ok, stalled_before_hello} = :socket.open(:local, control_socket_type(), :default)
+    on_exit(fn -> :socket.close(stalled_before_hello) end)
+    :ok = :socket.connect(stalled_before_hello, %{family: :local, path: path}, 1_000)
+
+    assert_receive {^reference, [:thousand_island, :acceptor, :econnaborted], _measurements,
+                    %{telemetry_span_context: ^acceptor_span}},
+                   4_000
+
+    :socket.close(stalled_before_hello)
+
+    # 2. Peer sends HELLO, reads READY, and stalls before HANDOFF -> 2s CONTROL_TIMEOUT.
+    {:ok, stalled_after_ready} = :socket.open(:local, control_socket_type(), :default)
+    on_exit(fn -> :socket.close(stalled_after_ready) end)
+    :ok = :socket.connect(stalled_after_ready, %{family: :local, path: path}, 1_000)
+    :ok = :socket.send(stalled_after_ready, phxp_empty_frame(1), 1_000)
+    expected_ready = phxp_empty_frame(2)
+    assert ^expected_ready = recv_exact_control(stalled_after_ready, 40)
+
+    assert_receive {^reference, [:thousand_island, :acceptor, :econnaborted], _measurements,
+                    %{telemetry_span_context: ^acceptor_span}},
+                   4_000
+
+    :socket.close(stalled_after_ready)
+
+    refute_receive {^reference, [:thousand_island, :acceptor, :stop], _, _}, 50
+    refute_receive {^reference, [:thousand_island, :acceptor, :start], _, _}, 50
+    refute_receive {^reference, [:thousand_island, :acceptor, :spawn_error], _, _}, 50
+
+    assert handoff_request(path, tls) =~ "200 OK"
+  end
+
+  @tag timeout: 30_000
+  test "disconnect on adopted releases connection_id and preserves adopted client connection", %{
+    tls: tls
+  } do
+    # Part 1: Direct Native.adopted/1 returns :econnaborted on peer disconnect and
+    # releases connection_id so the same connection_id can be used again cleanly.
+    path = Path.join(temporary_directory(), "direct-adopted.sock")
+    assert {:ok, broker} = Native.listen(path)
+    connection_id_hex = String.duplicate("ab", 16)
+
+    try do
+      with_sender_args(
+        path,
+        ["--mode", "drop_after_handoff", "--connection-id", connection_id_hex],
+        fn sender, port ->
+          assert {:ok, client} =
+                   :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 5_000)
+
+          try do
+            accept_task = Task.async(fn -> PhxPortHandoff.accept(broker) end)
+            assert finish_child(sender) == "SENT_AND_CLOSED\n"
+            assert {:ok, socket, receipt, _meta} = Task.await(accept_task, 5_000)
+
+            try do
+              assert {:error, :econnaborted} = Native.adopted(receipt)
+            after
+              :gen_tcp.close(socket)
+            end
+          after
+            :gen_tcp.close(client)
+          end
+        end
+      )
+
+      # Reusing the exact same connection_id must now succeed because respond/3
+      # removed it from broker.connection_ids even though send failed.
+      with_sender_args(path, ["--connection-id", connection_id_hex], fn sender, port ->
+        assert {:ok, client} =
+                 :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 5_000)
+
+        try do
+          assert {:ok, socket, receipt, _meta} = PhxPortHandoff.accept(broker)
+
+          try do
+            assert :ok = Native.adopted(receipt)
+            assert finish_child(sender) == "ADOPTED\n"
+          after
+            :gen_tcp.close(socket)
+          end
+        after
+          :gen_tcp.close(client)
+        end
+      end)
+    after
+      Native.close_listener(broker)
+    end
+
+    # Part 2: Full Bandit/ThousandIsland path when sender drops control UDS and its
+    # TCP fd copy immediately after SCM_RIGHTS (simulating phx-port 1s ADOPTED timeout):
+    # Transport.controlling_process/2 succeeds and the adopted TLS request completes.
+    {child_options, server_path} =
+      configure_endpoint(
+        ip: {127, 0, 0, 1},
+        port: 0,
+        thousand_island_options: [transport_options: tls]
+      )
+
+    reference = make_ref()
+
+    :ok =
+      :telemetry.attach_many(
+        reference,
+        [
+          [:thousand_island, :acceptor, :start],
+          [:thousand_island, :acceptor, :stop],
+          [:thousand_island, :acceptor, :spawn_error]
+        ],
+        &__MODULE__.report_acceptor_event/4,
+        {self(), reference}
+      )
+
+    on_exit(fn -> :telemetry.detach(reference) end)
+
+    start_supervised!({PhxPortHandoff, child_options})
+
+    assert_receive {^reference, [:thousand_island, :acceptor, :start], _, _}, 1_000
+
+    assert handoff_request(
+             server_path,
+             tls,
+             ["--mode", "drop_after_handoff"],
+             "SENT_AND_CLOSED\n"
+           ) =~
+             "200 OK"
+
+    refute_receive {^reference, [:thousand_island, :acceptor, :stop], _, _}, 50
+    refute_receive {^reference, [:thousand_island, :acceptor, :spawn_error], _, _}, 50
+  end
+
+  @tag timeout: 30_000
+  test "non-disconnect protocol and descriptor errors are preserved and not concealed as :econnaborted",
+       %{tls: tls} do
+    path = Path.join(temporary_directory(), "errors.sock")
+    assert {:ok, broker} = Native.listen(path)
+
+    try do
+      # 1. Malformed PHXP header -> explicit binary error, never :econnaborted.
+      {:ok, bad_magic} = :socket.open(:local, control_socket_type(), :default)
+
+      try do
+        :ok = :socket.connect(bad_magic, %{family: :local, path: path}, 1_000)
+        :ok = :socket.send(bad_magic, <<"XXXX", 1, 1, 0::16, 0::256>>, 1_000)
+        assert {:error, reason} = PhxPortHandoff.accept(broker)
+        assert is_binary(reason)
+        assert reason =~ "header is invalid"
+      after
+        :socket.close(bad_magic)
+      end
+
+      # 2. Zero descriptors with valid HANDOFF -> REJECTED(1) + explicit error.
+      with_sender_args(path, ["--mode", "zero_fds"], fn sender, _port ->
+        accept_task = Task.async(fn -> PhxPortHandoff.accept(broker) end)
+        assert {:error, reason} = Task.await(accept_task, 5_000)
+        assert is_binary(reason)
+        assert reason =~ "exactly one descriptor"
+        assert finish_child(sender) == "REJECTED 1\n"
+      end)
+
+      # 3. Non-TCP Unix socket descriptor -> REJECTED(1) + explicit error.
+      with_sender_args(path, ["--mode", "unix_fd"], fn sender, _port ->
+        accept_task = Task.async(fn -> PhxPortHandoff.accept(broker) end)
+        assert {:error, reason} = Task.await(accept_task, 5_000)
+        assert is_binary(reason)
+        assert reason =~ "not a connected TCP stream socket"
+        assert finish_child(sender) == "REJECTED 1\n"
+      end)
+
+      # 4. Duplicate active connection_id -> REJECTED(2) + explicit error.
+      duplicate_id_hex = String.duplicate("cd", 16)
+
+      with_sender_args(
+        path,
+        ["--mode", "drop_after_handoff", "--connection-id", duplicate_id_hex],
+        fn holder_sender, holder_port ->
+          assert {:ok, holder_client} =
+                   :gen_tcp.connect({127, 0, 0, 1}, holder_port, [:binary, active: false], 5_000)
+
+          try do
+            accept_task = Task.async(fn -> PhxPortHandoff.accept(broker) end)
+            assert finish_child(holder_sender) == "SENT_AND_CLOSED\n"
+            # Accept without calling Native.adopted/1 yet so connection_id remains active.
+            assert {:ok, holder_socket, holder_receipt, _meta} = Task.await(accept_task, 5_000)
+
+            try do
+              with_sender_args(path, ["--connection-id", duplicate_id_hex], fn dup_sender,
+                                                                               dup_port ->
+                assert {:ok, dup_client} =
+                         :gen_tcp.connect(
+                           {127, 0, 0, 1},
+                           dup_port,
+                           [:binary, active: false],
+                           5_000
+                         )
+
+                try do
+                  dup_accept_task = Task.async(fn -> PhxPortHandoff.accept(broker) end)
+                  assert {:error, reason} = Task.await(dup_accept_task, 5_000)
+                  assert is_binary(reason)
+                  assert reason =~ "duplicate handoff connection identifier"
+                  assert finish_child(dup_sender) == "REJECTED 2\n"
+                after
+                  :gen_tcp.close(dup_client)
+                end
+              end)
+
+              assert {:error, :econnaborted} = Native.adopted(holder_receipt)
+            after
+              :gen_tcp.close(holder_socket)
+            end
+          after
+            :gen_tcp.close(holder_client)
+          end
+        end
+      )
+
+      # Verify broker remains healthy and serves a normal TLS request via Transport.
+      Native.close_listener(broker)
+
+      {child_options, server_path} =
+        configure_endpoint(
+          ip: {127, 0, 0, 1},
+          port: 0,
+          thousand_island_options: [transport_options: tls]
+        )
+
+      start_supervised!({PhxPortHandoff, child_options})
+      assert handoff_request(server_path, tls) =~ "200 OK"
+    after
+      Native.close_listener(broker)
+    end
+  end
+
+  @tag timeout: 45_000
+  test "workload survives SIGSTOP/SIGCONT pause without acceptor crash or FD leak", %{tls: tls} do
+    cookie = Base.encode16(:crypto.strong_rand_bytes(16))
+    runtime = temporary_directory()
+    identity = {:workload, "sigstop-recovery-test"}
+
+    with_peer(cookie, fn peer, _peer_node ->
+      assert :ok = :peer.call(peer, :code, :add_paths, [:code.get_path()])
+
+      assert {:ok, _apps} =
+               :peer.call(peer, :application, :ensure_all_started, [:phx_port_handoff])
+
+      assert {:ok, _apps} = :peer.call(peer, :application, :ensure_all_started, [:bandit])
+
+      setup_code =
+        quote do
+          defmodule PeerHandoffEndpoint do
+            def init(options), do: options
+            def call(conn, _options), do: Plug.Conn.send_resp(conn, 200, "handoff")
+
+            def report(event, _measurements, metadata, table) do
+              :ets.insert(table, {System.unique_integer([:monotonic]), event, metadata})
+            end
+
+            def events(table) do
+              table
+              |> :ets.tab2list()
+              |> Enum.sort_by(&elem(&1, 0))
+              |> Enum.map(fn {_seq, event, metadata} -> {event, metadata} end)
+            end
+          end
+
+          System.put_env("PHX_PORT_RUNTIME_DIR", unquote(runtime))
+
+          Application.put_env(:phx_port_handoff, PeerHandoffEndpoint,
+            https: [
+              ip: {127, 0, 0, 1},
+              port: 0,
+              thousand_island_options: [transport_options: unquote(tls)]
+            ]
+          )
+
+          parent = self()
+
+          spawn(fn ->
+            table = :ets.new(:peer_acceptor_events, [:named_table, :public, :ordered_set])
+            reference = make_ref()
+
+            :ok =
+              :telemetry.attach_many(
+                reference,
+                [
+                  [:thousand_island, :acceptor, :start],
+                  [:thousand_island, :acceptor, :econnaborted],
+                  [:thousand_island, :acceptor, :stop],
+                  [:thousand_island, :acceptor, :spawn_error]
+                ],
+                &PeerHandoffEndpoint.report/4,
+                table
+              )
+
+            {:ok, _sup} =
+              PhxPortHandoff.start_link(
+                otp_app: :phx_port_handoff,
+                endpoint: PeerHandoffEndpoint,
+                identity: unquote(identity)
+              )
+
+            send(parent, :peer_ready)
+            Process.sleep(:infinity)
+          end)
+
+          receive do
+            :peer_ready -> :ok
+          end
+
+          table = :peer_acceptor_events
+
+          {PhxPortHandoff.endpoint_path(unquote(identity), "https"), table}
+        end
+
+      {{path, table}, _binding} = :peer.call(peer, Code, :eval_quoted, [setup_code], 5_000)
+
+      acceptor_span =
+        eventually(fn ->
+          events = :peer.call(peer, PeerHandoffEndpoint, :events, [table])
+
+          assert [{[:thousand_island, :acceptor, :start], %{telemetry_span_context: span}}] =
+                   Enum.filter(events, fn {event, _} ->
+                     event == [:thousand_island, :acceptor, :start]
+                   end)
+
+          span
+        end)
+
+      # Baseline normal request before pause.
+      assert handoff_request(path, tls) =~ "200 OK"
+
+      peer_os_pid = List.to_string(:peer.call(peer, :os, :getpid, []))
+      baseline_fds = open_fd_count(peer_os_pid)
+      baseline_ports = length(:peer.call(peer, :erlang, :ports, []))
+
+      # Freeze the entire workload BEAM process via SIGSTOP.
+      assert {"", 0} = System.cmd("kill", ["-STOP", peer_os_pid])
+
+      try do
+        # While frozen, queue 5 handoffs that send HELLO, time out, and disconnect.
+        for _ <- 1..5 do
+          abort_after_hello(path)
+        end
+      after
+        assert {"", 0} = System.cmd("kill", ["-CONT", peer_os_pid])
+      end
+
+      eventually(fn ->
+        events = :peer.call(peer, PeerHandoffEndpoint, :events, [table])
+
+        aborts =
+          Enum.filter(events, fn {event, meta} ->
+            event == [:thousand_island, :acceptor, :econnaborted] and
+              meta.telemetry_span_context == acceptor_span
+          end)
+
+        assert length(aborts) == 5
+      end)
+
+      events = :peer.call(peer, PeerHandoffEndpoint, :events, [table])
+
+      assert Enum.count(events, fn {event, _} ->
+               event == [:thousand_island, :acceptor, :start]
+             end) == 1
+
+      assert Enum.count(events, fn {event, _} ->
+               event in [
+                 [:thousand_island, :acceptor, :stop],
+                 [:thousand_island, :acceptor, :spawn_error]
+               ]
+             end) == 0
+
+      # Post-pause recovery: both a post-SCM_RIGHTS UDS disconnect and a fresh
+      # normal TLS handoff must succeed immediately.
+      assert handoff_request(path, tls, ["--mode", "drop_after_handoff"], "SENT_AND_CLOSED\n") =~
+               "200 OK"
+
+      assert handoff_request(path, tls) =~ "200 OK"
+
+      # Allow async port monitor / socket cleanup to settle and verify no FD/port leak.
+      eventually(fn ->
+        assert length(:peer.call(peer, :erlang, :ports, [])) <= baseline_ports
+
+        if baseline_fds != nil do
+          assert open_fd_count(peer_os_pid) <= baseline_fds
+        end
+      end)
+    end)
+  end
+
   def report_connection_stop(_event, measurements, metadata, {pid, reference}) do
     send(pid, {reference, measurements, metadata})
   end
 
   def report_acceptor_event(event, measurements, metadata, {pid, reference}) do
     send(pid, {reference, event, measurements, metadata})
+  end
+
+  defp abort_before_hello(path) do
+    {:ok, control} = :socket.open(:local, control_socket_type(), :default)
+
+    try do
+      :ok = :socket.connect(control, %{family: :local, path: path}, 1_000)
+    after
+      :socket.close(control)
+    end
   end
 
   defp abort_after_hello(path) do
@@ -522,27 +970,29 @@ defmodule PhxPortHandoff.TransportTest do
 
   # The sender, not the TCP peer, shares the imported open file description.
   # Keep it outside this VM and never change its O_NONBLOCK flags after delivery.
-  defp handoff_request(path, tls) do
+  defp handoff_request(path, tls, sender_args \\ [], expected_sender_output \\ "ADOPTED\n") do
     cacertfile = certificate_authority_file(tls)
     script = Path.expand("support/tls_client.exs", __DIR__)
 
-    with_sender(path, fn sender, port ->
+    with_sender_args(path, sender_args, fn sender, port ->
       with_child(
         "elixir",
         ["--erl", "+S 2:2", script, Integer.to_string(port), cacertfile],
         fn client, os_pid ->
           assert read_child_line(client) == "READY #{os_pid}"
-          assert finish_child(sender) == "ADOPTED\n"
+          assert finish_child(sender) == expected_sender_output
           finish_child(client)
         end
       )
     end)
   end
 
-  defp with_sender(path, callback) do
+  defp with_sender(path, callback), do: with_sender_args(path, [], callback)
+
+  defp with_sender_args(path, args, callback) do
     script = Path.expand("support/phxp_sender.py", __DIR__)
 
-    with_child("python3", [script], fn sender, os_pid ->
+    with_child("python3", [script | args], fn sender, os_pid ->
       expected_pid = Integer.to_string(os_pid)
       assert ["READY", ^expected_pid, port] = String.split(read_child_line(sender))
       port = String.to_integer(port)
@@ -550,6 +1000,26 @@ defmodule PhxPortHandoff.TransportTest do
       assert Port.command(sender, path <> "\n")
       callback.(sender, port)
     end)
+  end
+
+  defp open_fd_count(os_pid) do
+    if :os.type() == {:unix, :linux} do
+      length(File.ls!("/proc/#{os_pid}/fd"))
+    else
+      nil
+    end
+  end
+
+  defp eventually(fun, attempts \\ 40)
+
+  defp eventually(fun, 1), do: fun.()
+
+  defp eventually(fun, attempts) do
+    fun.()
+  rescue
+    ExUnit.AssertionError ->
+      Process.sleep(25)
+      eventually(fun, attempts - 1)
   end
 
   defp with_peer(cookie, callback) do

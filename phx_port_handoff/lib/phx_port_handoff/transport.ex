@@ -58,9 +58,12 @@ defmodule PhxPortHandoff.Transport do
 
   @impl true
   def controlling_process(%__MODULE__{socket: socket, receipt: receipt}, pid) do
-    with :ok <- :gen_tcp.controlling_process(socket, pid),
-         :ok <- Native.adopted(receipt) do
-      :ok
+    with :ok <- :gen_tcp.controlling_process(socket, pid) do
+      case Native.adopted(receipt) do
+        :ok -> :ok
+        {:error, :econnaborted} -> :ok
+        {:error, _reason} = error -> error
+      end
     end
   end
 
